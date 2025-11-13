@@ -1,0 +1,16 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  color-scheme: light;
+}
+
+body {
+  @apply bg-white text-text min-h-screen;
+}
+
+.bg-radial {
+  background: radial-gradient(circle at top left, rgba(59, 130, 246, 0.18), transparent 45%),
+    radial-gradient(circle at bottom right, rgba(37, 99, 235, 0.18), transparent 55%);
+}

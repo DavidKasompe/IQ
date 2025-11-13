@@ -1,0 +1,57 @@
+.DS_Store
+Thumbs.db
+
+# Logs
+*.log
+logs/
+
+# Node / Frontend
+node_modules/
+frontend/node_modules/
+dist/
+frontend/dist/
+.vite/
+frontend/.vite/
+coverage/
+
+# Python / Backend
+__pycache__/
+*.py[cod]
+*.pyo
+*.egg-info/
+.eggs/
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.cache/
+
+# Env files
+.env
+.env.*
+
+# IDE
+.vscode/
+.idea/
+
+# Build outputs
+build/
+out/
+
+# Notebooks
+.ipynb_checkpoints/
+
+# Ignore datasets
+backend/data/
+barber-motorsports-park/
+circuit-of-the-americas/
+road-america/
+
+# Ignore PDFs
+*.pdf
+
+# Ignore macOS junk
+__MACOSX/
+._*
+

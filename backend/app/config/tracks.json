@@ -1,0 +1,58 @@
+{
+  "barber": {
+    "name": "Barber Motorsports Park",
+    "source_dir": "c:/Users/user/Desktop/race/barber-motorsports-park/barber",
+    "lap_pattern": "R1_*lap_time*.csv",
+    "map_asset": "/maps/barber.png",
+    "driver_aliases": {},
+    "vehicle_roster": {}
+  },
+  "cota": {
+    "name": "Circuit of The Americas",
+    "source_dir": "c:/Users/user/Desktop/race/circuit-of-the-americas",
+    "lap_pattern": "*lap_time*R1*.csv",
+    "map_asset": "/maps/cota.png",
+    "driver_aliases": {},
+    "vehicle_roster": {}
+  },
+  "road_america": {
+    "name": "Road America",
+    "source_dir": "c:/Users/user/Desktop/race/road-america",
+    "lap_pattern": "*lap_time*R1*.csv",
+    "map_asset": "/maps/road-america.png",
+    "driver_aliases": {},
+    "vehicle_roster": {}
+  },
+  "sebring": {
+    "name": "Sebring International Raceway",
+    "source_dir": "c:/Users/user/Desktop/race/sebring (1)",
+    "lap_pattern": "*lap_time*R1*.csv",
+    "map_asset": "/maps/sebring.png",
+    "driver_aliases": {},
+    "vehicle_roster": {}
+  },
+  "indianapolis": {
+    "name": "Indianapolis Motor Speedway RC",
+    "source_dir": "c:/Users/user/Downloads/indianapolis",
+    "lap_pattern": "*lap_time*R1*.csv",
+    "map_asset": "/maps/indianapolis.png",
+    "driver_aliases": {},
+    "vehicle_roster": {}
+  },
+  "virginia": {
+    "name": "Virginia International Raceway",
+    "source_dir": "c:/Users/user/Downloads/virginia-international-raceway",
+    "lap_pattern": "*lap_time*R1*.csv",
+    "map_asset": "/maps/vir.png",
+    "driver_aliases": {},
+    "vehicle_roster": {}
+  },
+  "sonoma": {
+    "name": "Sonoma Raceway",
+    "source_dir": "c:/Users/user/Downloads/sonoma",
+    "lap_pattern": "*lap_time*R1*.csv",
+    "map_asset": "/maps/sonoma.png",
+    "driver_aliases": {},
+    "vehicle_roster": {}
+  }
+}
