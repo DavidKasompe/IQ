@@ -4,7 +4,10 @@ import { TRACKS, getTrackById } from '../config/tracks.js';
 const TrackContext = createContext(undefined);
 
 export function TrackProvider({ children }) {
-  const [trackId, setTrackId] = useState(TRACKS[0].id);
+  const [trackId, setTrackId] = useState(() => {
+    const saved = localStorage.getItem('defaultTrack');
+    return saved && TRACKS.some(t => t.id === saved) ? saved : TRACKS[0].id;
+  });
 
   const value = useMemo(() => {
     const track = getTrackById(trackId);

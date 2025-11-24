@@ -14,7 +14,7 @@ export default function App() {
         <Route index element={<Home />} />
         <Route path="/insights" element={<TelemetryAnalysis />} />
         <Route path="/telemetry" element={<TelemetryAnalysis />} />
-        <Route path="/tracks" element={<TrackMapViewer />} />
+        <Route path="/tracks/:id?" element={<TrackMapViewer />} />
         <Route path="/comparison" element={<DriverComparison />} />
         <Route path="/strategy" element={<RaceStrategy />} />
         <Route path="/settings" element={<SettingsAbout />} />

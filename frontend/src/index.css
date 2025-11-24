@@ -2,12 +2,8 @@
 @tailwind components;
 @tailwind utilities;
 
-:root {
-  color-scheme: light;
-}
-
 body {
-  @apply bg-white text-text min-h-screen;
+  @apply bg-white text-text min-h-screen dark:bg-black dark:text-white transition-colors duration-200;
 }
 
 .bg-radial {

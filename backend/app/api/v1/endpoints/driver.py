@@ -74,7 +74,9 @@ async def compare_drivers(
 
 
 def _load_track_registry() -> dict:
-    reg_path = Path(__file__).resolve().parents[2] / "app" / "config" / "tracks.json"
+    # driver.py is in app/api/v1/endpoints
+    # parents[0]=endpoints, [1]=v1, [2]=api, [3]=app, [4]=backend
+    reg_path = Path(__file__).resolve().parents[3] / "config" / "tracks.json"
     if not reg_path.exists():
         return {}
     with reg_path.open("r", encoding="utf-8") as f:
@@ -96,14 +98,81 @@ def _resolve_dataframe(track: Optional[str]) -> pd.DataFrame:
             if files:
                 abs_path = files[0].as_posix()
                 try:
-                    return load_csv(abs_path)
+                    df = load_csv(abs_path)
+                    # Auto-build roster by scanning nearby Results CSVs
+                    def _auto_build_roster(dir_path: Path) -> dict:
+                        roster_patterns = [
+                            "*Results*.csv", "*Result*.csv", "*Fastest*Driver*.csv", "*Entry*.csv", "*Entrant*.csv", "*Roster*.csv",
+                            "*Results*.CSV", "*Result*.CSV", "*Fastest*Driver*.CSV", "*Entry*.CSV", "*Entrant*.CSV", "*Roster*.CSV"
+                        ]
+                        cand: list[Path] = []
+                        search_roots = [dir_path]
+                        if dir_path.parent and dir_path.parent.exists():
+                            search_roots.append(dir_path.parent)
+                        for root in search_roots:
+                            for pat in roster_patterns:
+                                cand.extend(root.rglob(pat))
+                        if not cand:
+                            return {}
+                        latest = sorted(cand, key=lambda p: p.stat().st_mtime, reverse=True)[0]
+                        try:
+                            rdf = pd.read_csv(latest.as_posix())
+                        except Exception:
+                            return {}
+                        # Identify columns
+                        driver_cols = ["Driver", "Driver Name", "Name", "Competitor", "Entry", "DRIVER"]
+                        id_cols = [
+                            "vehicle_id", "original_vehicle_id", "vehicle_number", "No", "Number", "Car No", "CarNo", "CAR", "CAR_NO"
+                        ]
+                        dcol = next((c for c in driver_cols if c in rdf.columns), None)
+                        icol = next((c for c in id_cols if c in rdf.columns), None)
+                        if not dcol or not icol:
+                            return {}
+                        mapping = {}
+                        for _, row in rdf[[icol, dcol]].dropna().iterrows():
+                            key = str(row[icol]).strip()
+                            val = str(row[dcol]).strip()
+                            if key:
+                                mapping[key] = val
+                        return mapping
+
+                    auto_roster = _auto_build_roster(candidate_dir)
+
+                    # Apply driver mappings (explicit + auto)
+                    vehicle_roster = entry.get("vehicle_roster") or {}
+                    driver_aliases = entry.get("driver_aliases") or {}
+                    # Merge explicit over auto
+                    if auto_roster:
+                        vehicle_roster = {**auto_roster, **vehicle_roster}
+                    if isinstance(vehicle_roster, dict) and 'vehicle_id' in df.columns:
+                        df['Driver'] = df['vehicle_id'].astype(str).map(vehicle_roster).fillna(df['vehicle_id'].astype(str))
+                    elif isinstance(vehicle_roster, dict) and 'vehicle_number' in df.columns:
+                        df['Driver'] = df['vehicle_number'].astype(str).map(vehicle_roster).fillna(df.get('Driver', df['vehicle_number'].astype(str)))
+                    # If there is already a driver-like column, apply aliases
+                    from app.services.data_loader import DRIVER_COLUMN_ALIASES as _ALIAS
+                    for col in _ALIAS:
+                        if col in df.columns and isinstance(driver_aliases, dict):
+                            df[col] = df[col].astype(str).map(lambda x: driver_aliases.get(x, x))
+                    return df
                 except Exception:
                     pass
     # fallback to default dataset loader via analysis build_summary side path
     # but here we only need a dataframe; reuse analysis resolution by reading env default
     from app.services.data_loader import load_default_dataset
     try:
-        return load_default_dataset()
+        df = load_default_dataset()
+        # Best-effort mapping using default track (if provided)
+        if track and track in registry:
+            entry = registry[track]
+            vehicle_roster = entry.get("vehicle_roster") or {}
+            driver_aliases = entry.get("driver_aliases") or {}
+            if isinstance(vehicle_roster, dict) and 'vehicle_id' in df.columns:
+                df['Driver'] = df['vehicle_id'].astype(str).map(vehicle_roster).fillna(df['vehicle_id'].astype(str))
+            from app.services.data_loader import DRIVER_COLUMN_ALIASES as _ALIAS
+            for col in _ALIAS:
+                if col in df.columns and isinstance(driver_aliases, dict):
+                    df[col] = df[col].astype(str).map(lambda x: driver_aliases.get(x, x))
+        return df
     except Exception:
         return pd.DataFrame()
 
@@ -126,6 +195,23 @@ def _normalize_trace(values: pd.Series, length: int = 100) -> list[float]:
     return [round(float(x), 3) for x in interp]
 
 
+def _find_telemetry_file(track: Optional[str]) -> Optional[Path]:
+    registry = _load_track_registry()
+    if track and track in registry:
+        entry = registry[track]
+        source_dir = entry.get("source_dir")
+        base_dir = Path(__file__).resolve().parents[4]
+        src_path = Path(source_dir) if source_dir else None
+        candidate_dir = src_path if (src_path and src_path.is_absolute()) else (base_dir / source_dir)
+        if candidate_dir.exists():
+            files = sorted(candidate_dir.rglob("*telemetry_data.csv"), key=lambda p: p.stat().st_size, reverse=True)
+            if files:
+                return files[0]
+    return None
+
+import subprocess
+import io
+
 @router.get("/overlay")
 async def driver_overlay(
     driverA: Optional[str] = Query(default=None),
@@ -133,14 +219,12 @@ async def driver_overlay(
     track: Optional[str] = Query(default=None),
     length: int = Query(default=100, ge=20, le=500)
 ):
-    """Return normalized overlay traces for two drivers: speed, throttle, brake, and deltas.
-
-    Normalization: resample each driver's time-ordered samples to a fixed-length array in index space.
-    """
+    """Return normalized overlay traces for two drivers: speed, throttle, brake, and deltas."""
     try:
-        df = _resolve_dataframe(track)
-        if df is None or df.empty:
-            return {
+        # 1. Resolve Driver Names -> Vehicle IDs using the lap time file (fast)
+        lap_df = _resolve_dataframe(track)
+        if lap_df is None or lap_df.empty:
+             return {
                 "track": track,
                 "driverA": driverA,
                 "driverB": driverB,
@@ -148,110 +232,174 @@ async def driver_overlay(
                 "speed": {"a": [], "b": [], "delta": []},
                 "throttle": {"a": [], "b": [], "delta": []},
                 "brake": {"a": [], "b": [], "delta": []},
+                "corners": {"a": [], "b": [], "delta": []},
             }
 
-        driver_col = _first_column(df, DRIVER_COLUMN_ALIASES) or "Driver"
-        lap_col = _first_column(df, LAP_COLUMN_ALIASES) or "lap"
-        speed_col = _first_column(df, SPEED_COLUMNS)
-        thr_col = _first_column(df, THROTTLE_COLUMNS)
-        brk_col = _first_column(df, BRAKE_COLUMNS)
+        driver_col = _first_column(lap_df, DRIVER_COLUMN_ALIASES) or "Driver"
+        
+        # Build map: Name -> ID
+        # We need vehicle_id to query the telemetry file
+        name_to_id = {}
+        if 'vehicle_id' in lap_df.columns and driver_col in lap_df.columns:
+            # Create mapping
+            mapping_df = lap_df[[driver_col, 'vehicle_id']].dropna().drop_duplicates()
+            name_to_id = dict(zip(mapping_df[driver_col], mapping_df['vehicle_id']))
+        
+        # Determine drivers if not provided
+        if not driverA or not driverB:
+            # Pick top 2 by speed or just first 2
+            candidates = list(name_to_id.keys())
+            if not driverA and candidates: driverA = candidates[0]
+            if not driverB and len(candidates) > 1: driverB = candidates[1]
+            elif not driverB and candidates: driverB = candidates[0] # Compare with self if only 1
 
-        # If signals are missing, return empty arrays gracefully
-        def pick_signal(col_name: Optional[str]) -> pd.Series:
-            if col_name and col_name in df.columns:
-                return pd.to_numeric(df[col_name], errors="coerce").dropna()
-            return pd.Series(dtype=float)
+        id_a = name_to_id.get(driverA)
+        id_b = name_to_id.get(driverB)
 
-        # Choose drivers: default to two best by average speed if names are not provided
-        if driver_col not in df.columns:
-            return {
-                "track": track,
-                "driverA": driverA,
-                "driverB": driverB,
-                "labels": list(range(1, length + 1)),
-                "speed": {"a": [], "b": [], "delta": []},
-                "throttle": {"a": [], "b": [], "delta": []},
-                "brake": {"a": [], "b": [], "delta": []},
+        # 2. Load Telemetry Data (Optimized with grep)
+        telemetry_file = _find_telemetry_file(track)
+        full_df = pd.DataFrame()
+
+        if telemetry_file and (id_a or id_b):
+            target_ids = [id for id in [id_a, id_b] if id is not None]
+            
+            # Field mapping for pivoting
+            field_map = {
+                "speed": "Speed",
+                "aps": "Throttle",
+                "pbrake_f": "Brake",
+                "Steering_Angle": "Steering",
             }
-
-        avg_speed_per_driver = (
-            df.groupby(driver_col)[speed_col].mean(numeric_only=True) if speed_col else pd.Series(dtype=float)
-        )
-        ranked = list(avg_speed_per_driver.sort_values(ascending=False).index) if not avg_speed_per_driver.empty else list(df[driver_col].dropna().unique())
-        a_name = driverA or (ranked[0] if ranked else None)
-        b_name = driverB or (ranked[1] if len(ranked) > 1 else None)
-        if not a_name or not b_name:
-            return {
-                "track": track,
-                "driverA": a_name,
-                "driverB": b_name,
-                "labels": list(range(1, length + 1)),
-                "speed": {"a": [], "b": [], "delta": []},
-                "throttle": {"a": [], "b": [], "delta": []},
-                "brake": {"a": [], "b": [], "delta": []},
-            }
-
-        def extract_driver_trace(name: str, col: Optional[str]) -> list[float]:
-            if not col or col not in df.columns:
-                return []
-            sub = df[df[driver_col] == name]
-            # Sort if both columns exist; avoid unsupported kwargs
+            
             try:
-                if (lap_col in df.columns) and ('timestamp' in df.columns):
-                    sub = sub.sort_values([lap_col, 'timestamp'])
-            except Exception:
-                pass
-            if sub.empty:
-                return []
-            series = pd.to_numeric(sub[col], errors='coerce').dropna()
-            if series.empty:
-                return []
-            return _normalize_trace(series, length)
+                # Get header first
+                header = pd.read_csv(telemetry_file, nrows=0).columns.tolist()
+                
+                # Construct grep pattern
+                # Escape special characters if necessary, but IDs are usually safe
+                pattern = "|".join([str(tid) for tid in target_ids])
+                
+                # Run grep
+                # We use -F (fixed strings) if possible, but we need OR, so -E (extended regex)
+                cmd = ["grep", "-E", pattern, str(telemetry_file)]
+                
+                # Run subprocess
+                proc = subprocess.run(cmd, capture_output=True, text=True)
+                
+                if proc.returncode == 0 and proc.stdout:
+                    # Read into DataFrame
+                    # Use io.StringIO to treat the string as a file
+                    full_df = pd.read_csv(io.StringIO(proc.stdout), names=header, header=None)
+                    
+                    # Filter by telemetry_name (optimization)
+                    required_fields = list(field_map.keys())
+                    full_df = full_df[full_df['telemetry_name'].isin(required_fields)]
+                else:
+                    # Fallback or empty
+                    # If grep returns 1, it means no matches found
+                    pass
 
-        a_speed = extract_driver_trace(a_name, speed_col)
-        b_speed = extract_driver_trace(b_name, speed_col)
-        a_thr = extract_driver_trace(a_name, thr_col)
-        b_thr = extract_driver_trace(b_name, thr_col)
-        a_brk = extract_driver_trace(a_name, brk_col)
-        b_brk = extract_driver_trace(b_name, brk_col)
+            except Exception as e:
+                print(f"Error processing telemetry file with grep: {e}")
+                # Fallback to chunked read if grep fails (e.g. not found)
+                try:
+                    chunks = []
+                    required_fields = list(field_map.keys())
+                    with pd.read_csv(telemetry_file, chunksize=500000) as reader:
+                        for chunk in reader:
+                            filtered = chunk[chunk['vehicle_id'].isin(target_ids)]
+                            if not filtered.empty:
+                                filtered = filtered[filtered['telemetry_name'].isin(required_fields)]
+                                chunks.append(filtered)
+                    if chunks:
+                        full_df = pd.concat(chunks)
+                except Exception as e2:
+                    print(f"Fallback failed: {e2}")
 
-        def delta(a: list[float], b: list[float]) -> list[float]:
-            n = min(len(a), len(b))
-            return [round(a[i] - b[i], 3) for i in range(n)]
+            if not full_df.empty:
+                try:
+                    # Pivot: index=(vehicle_id, timestamp), columns=telemetry_name, values=telemetry_value
+                    # Process per driver
+                    def process_driver(d_id):
+                        if not d_id: return pd.DataFrame()
+                        d_data = full_df[full_df['vehicle_id'] == d_id]
+                        if d_data.empty: return pd.DataFrame()
+                        
+                        # Pivot
+                        pivoted = d_data.pivot_table(
+                            index='timestamp', 
+                            columns='telemetry_name', 
+                            values='telemetry_value', 
+                            aggfunc='first'
+                        )
+                        # Rename columns
+                        pivoted = pivoted.rename(columns=field_map)
+                        return pivoted.reset_index()
 
-        def to_percent(arr: list[float]) -> list[float]:
-            if not arr:
-                return []
-            mn = min(arr)
-            mx = max(arr)
-            if mx - mn <= 1e-9:
-                return [0.0 for _ in arr]
-            return [round(100.0 * (x - mn) / (mx - mn), 1) for x in arr]
+                    df_a = process_driver(id_a)
+                    df_b = process_driver(id_b)
+                    
+                    # Normalize traces
+                    def get_trace(df, col):
+                        if df.empty or col not in df.columns: return []
+                        series = pd.to_numeric(df[col], errors='coerce').dropna()
+                        return _normalize_trace(series, length)
 
-        def corners_from(speed: list[float], brake: list[float]) -> list[float]:
-            # Corner intensity: high when speed is low and/or brake is high
-            if not speed and not brake:
-                return []
-            n = min(len(speed) if speed else length, len(brake) if brake else length, length)
-            sp = speed[:n] if speed else [0.0] * n
-            br = brake[:n] if brake else [0.0] * n
-            sp_pct = to_percent(sp)
-            # invert speed percentage so lower speed -> higher corner intensity
-            sp_inv = [round(100.0 - v, 1) for v in sp_pct]
-            br_pct = to_percent(br)
-            return [round((sp_inv[i] + br_pct[i]) / 2.0, 1) for i in range(n)]
+                    a_speed = get_trace(df_a, "Speed")
+                    b_speed = get_trace(df_b, "Speed")
+                    a_thr = get_trace(df_a, "Throttle")
+                    b_thr = get_trace(df_b, "Throttle")
+                    a_brk = get_trace(df_a, "Brake")
+                    b_brk = get_trace(df_b, "Brake")
+                    
+                    # Calculate deltas and corners
+                    def delta(a, b):
+                        n = min(len(a), len(b))
+                        return [round(a[i] - b[i], 3) for i in range(n)]
 
-        labels = list(range(1, max(len(a_speed), len(b_speed), length) + 1))[:length]
+                    def to_percent(arr):
+                        if not arr: return []
+                        mn, mx = min(arr), max(arr)
+                        if mx - mn <= 1e-9: return [0.0 for _ in arr]
+                        return [round(100.0 * (x - mn) / (mx - mn), 1) for x in arr]
+
+                    def corners_from(speed, brake):
+                        if not speed and not brake: return []
+                        n = min(len(speed) if speed else length, len(brake) if brake else length, length)
+                        sp = speed[:n] if speed else [0.0] * n
+                        br = brake[:n] if brake else [0.0] * n
+                        sp_pct = to_percent(sp)
+                        sp_inv = [round(100.0 - v, 1) for v in sp_pct]
+                        br_pct = to_percent(br)
+                        return [round((sp_inv[i] + br_pct[i]) / 2.0, 1) for i in range(n)]
+
+                    labels = list(range(1, length + 1))
+                    
+                    return {
+                        "track": track,
+                        "driverA": driverA,
+                        "driverB": driverB,
+                        "labels": labels,
+                        "speed": {"a": a_speed, "b": b_speed, "delta": delta(a_speed, b_speed)},
+                        "throttle": {"a": a_thr, "b": b_thr, "delta": delta(a_thr, b_thr)},
+                        "brake": {"a": a_brk, "b": b_brk, "delta": delta(a_brk, b_brk)},
+                        "corners": {"a": corners_from(a_speed, a_brk), "b": corners_from(b_speed, b_brk), "delta": delta(corners_from(a_speed, a_brk), corners_from(b_speed, b_brk))},
+                    }
+                except Exception as e:
+                     print(f"Error in pivoting/processing: {e}")
+
+        # Fallback if no telemetry file or error
         return {
             "track": track,
-            "driverA": a_name,
-            "driverB": b_name,
-            "labels": labels,
-            "speed": {"a": a_speed, "b": b_speed, "delta": delta(a_speed, b_speed)},
-            "throttle": {"a": a_thr, "b": b_thr, "delta": delta(a_thr, b_thr)},
-            "brake": {"a": a_brk, "b": b_brk, "delta": delta(a_brk, b_brk)},
-            "corners": {"a": corners_from(a_speed, a_brk), "b": corners_from(b_speed, b_brk), "delta": delta(corners_from(a_speed, a_brk), corners_from(b_speed, b_brk))},
+            "driverA": driverA,
+            "driverB": driverB,
+            "labels": list(range(1, length + 1)),
+            "speed": {"a": [], "b": [], "delta": []},
+            "throttle": {"a": [], "b": [], "delta": []},
+            "brake": {"a": [], "b": [], "delta": []},
+            "corners": {"a": [], "b": [], "delta": []},
         }
+
     except HTTPException:
         raise
     except Exception as exc:

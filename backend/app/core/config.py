@@ -28,9 +28,17 @@ class Settings(BaseSettings):
     data_dir: Path = base_dir / "data"
     tracks_config_path: Path = base_dir / "app" / "config" / "tracks.json"
 
+    # LLM / strategy configuration (loaded from .env)
+    llm_provider_url: AnyHttpUrl | None = None
+    llm_api_key: str | None = None
+    llm_model: str = "gpt-4o-mini"
+    llm_max_tokens: int = 700
+    llm_timeout_ms: int = 60000
+
     model_config = SettingsConfigDict(
         case_sensitive=True,
         env_file=".env",
+        extra="ignore",  # ignore env vars that are not declared as fields
     )
 
 

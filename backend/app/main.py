@@ -20,13 +20,17 @@ app = FastAPI(
     debug=settings.debug,
 )
 
-cors_origins = [str(origin) for origin in (settings.backend_cors_origins or ["*"])]
+cors_origins = [str(origin) for origin in (settings.backend_cors_origins or [])]
+# Explicitly add frontend origins to ensure they are present as strings
+cors_origins.extend(["http://localhost:5173", "http://localhost:3000", "http://127.0.0.1:5173"])
+
+print(f"DEBUG: CORS allowed origins: {cors_origins}")
 
 app.add_middleware(
     CORSMiddleware,
     allow_origins=cors_origins,
-    allow_origin_regex=".*",
-    allow_credentials=False,
+    allow_origin_regex=None, # Remove regex to rely on explicit list
+    allow_credentials=True, # Enable credentials
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -125,12 +129,135 @@ def _center_for_track(track_id: str | None) -> dict:
     return TRACK_COORDS.get(track_id, TRACK_COORDS["default"])
 
 
+import csv
+import json
+from pathlib import Path
+
+# Load track config to find source directories
+TRACK_CONFIG_PATH = Path(__file__).resolve().parent / "config" / "tracks.json"
+
+def _get_track_source_dir(track_id: str) -> Path | None:
+    if not TRACK_CONFIG_PATH.exists():
+        return None
+    try:
+        with open(TRACK_CONFIG_PATH, "r") as f:
+            config = json.load(f)
+        entry = config.get(track_id)
+        if entry and "source_dir" in entry:
+            # Handle absolute or relative paths
+            path = Path(entry["source_dir"])
+            if not path.is_absolute():
+                # Assume relative to backend root
+                path = Path(__file__).resolve().parent.parent / entry["source_dir"]
+            return path
+    except Exception as e:
+        logger.error(f"Error loading track config: {e}")
+    return None
+
+def _find_telemetry_file(source_dir: Path) -> Path | None:
+    if not source_dir.exists():
+        return None
+    # Look for the large telemetry data file
+    files = list(source_dir.rglob("*telemetry_data.csv"))
+    if files:
+        # Sort by size (largest likely has the data) or name
+        files.sort(key=lambda p: p.stat().st_size, reverse=True)
+        return files[0]
+    return None
+
 @app.websocket("/ws/telemetry")
 async def telemetry_ws(websocket: WebSocket):
     track_id = websocket.query_params.get("track")
     profile = _profile_for_track(track_id)
     center = _center_for_track(track_id)
+    
     await websocket.accept()
+    
+    # Try to find real data
+    csv_file = None
+    source_dir = _get_track_source_dir(track_id) if track_id else None
+    if source_dir:
+        csv_file = _find_telemetry_file(source_dir)
+        
+    if csv_file:
+        logger.info(f"Streaming real telemetry from {csv_file}")
+        try:
+            with open(csv_file, "r") as f:
+                reader = csv.DictReader(f)
+                
+                # Buffer for grouping by timestamp
+                current_timestamp = None
+                packet = {}
+                
+                # Mapping from CSV telemetry_name to frontend keys
+                # CSV names: ['accx_can', 'accy_can', 'aps', 'pbrake_r', 'pbrake_f', 'gear', 'VBOX_Long_Minutes', 'VBOX_Lat_Min', 'Steering_Angle', 'nmot', 'speed']
+                field_map = {
+                    "speed": "speed",
+                    "aps": "throttle",
+                    "pbrake_f": "brake",
+                    "pbrake_r": "brake_rear", # Use max or avg later
+                    "gear": "gear",
+                    "nmot": "rpm",
+                    "accx_can": "accX",
+                    "accy_can": "accY",
+                    "Steering_Angle": "steering"
+                }
+                
+                for row in reader:
+                    ts = row.get("timestamp")
+                    t_name = row.get("telemetry_name")
+                    t_value = row.get("telemetry_value")
+                    
+                    if not ts or not t_name:
+                        continue
+                        
+                    if ts != current_timestamp:
+                        if packet:
+                            # Send previous packet
+                            # Process brake (max of front/rear if both exist, or just front)
+                            if "brake_rear" in packet:
+                                packet["brake"] = max(float(packet.get("brake", 0)), float(packet.pop("brake_rear")))
+                                
+                            # Fill missing defaults to avoid UI glitches
+                            packet.setdefault("speed", 0)
+                            packet.setdefault("rpm", 0)
+                            packet.setdefault("gear", 0)
+                            packet.setdefault("throttle", 0)
+                            packet.setdefault("brake", 0)
+                            packet.setdefault("accX", 0)
+                            packet.setdefault("accY", 0)
+                            packet.setdefault("steering", 0)
+                            
+                            # Add track info
+                            packet["track"] = track_id or "default"
+                            
+                            # Send
+                            await websocket.send_json({"type": "telemetry:update", "payload": packet})
+                            
+                            # Control playback speed (approximate real-time)
+                            # Since we don't have delta time easily, just sleep a bit
+                            # Real data might be 10Hz or 60Hz. 0.05s sleep = 20Hz
+                            await asyncio.sleep(0.05) 
+                            
+                        current_timestamp = ts
+                        packet = {}
+                    
+                    # Add value to current packet
+                    if t_name in field_map:
+                        key = field_map[t_name]
+                        try:
+                            val = float(t_value)
+                            packet[key] = val
+                        except ValueError:
+                            pass
+                            
+        except Exception as e:
+            logger.error(f"Error streaming CSV: {e}")
+            # Fall through to synthetic if error
+            pass
+
+    # Fallback to synthetic data if no file or file ends/errors
+    logger.info("Starting synthetic telemetry stream")
     tick = 0
     prev_lat = None
     prev_lon = None
@@ -138,14 +265,12 @@ async def telemetry_ws(websocket: WebSocket):
         while True:
             tick += 1
             # Synthetic GPS: small elliptical loop around track center
-            # Rough conversion: ~111,320 meters per degree lat; lon scales by cos(lat)
             lat0 = center["lat"]
             lon0 = center["lon"]
             meters_per_deg_lat = 111_320.0
             meters_per_deg_lon = meters_per_deg_lat * max(0.1, abs(__import__("math").cos(__import__("math").radians(lat0))))
-            # ellipse radii in meters (tight loop on map)
-            a_m = 250.0  # east-west
-            b_m = 150.0  # north-south
+            a_m = 250.0
+            b_m = 150.0
             import math
             ang = (tick % 3600) * (2 * math.pi / 360.0)
             dx_m = a_m * math.cos(ang)
@@ -154,11 +279,10 @@ async def telemetry_ws(websocket: WebSocket):
             dlat = dy_m / meters_per_deg_lat
             lat = lat0 + dlat
             lon = lon0 + dlon
-            # Heading (degrees, 0=north, clockwise) from previous point
+            
             heading = None
             try:
                 if prev_lat is not None and prev_lon is not None:
-                    import math
                     dy = (lat - prev_lat)
                     dx = (lon - prev_lon)
                     if abs(dy) > 1e-9 or abs(dx) > 1e-9:
@@ -177,10 +301,13 @@ async def telemetry_ws(websocket: WebSocket):
                 "tireWear": round(random.uniform(*profile["tireWear"]), 1),
                 "pitWindow": round(random.uniform(*profile["pitWindow"]), 1),
                 "track": track_id or "default",
-                # Synthetic GPS fields
                 "lat": round(lat, 6),
                 "lon": round(lon, 6),
                 "heading": round(heading, 1) if heading is not None else None,
+                # Added missing fields for synthetic data
+                "accX": round(random.uniform(-1.5, 1.5), 2),
+                "accY": round(random.uniform(-1.5, 1.5), 2),
+                "steering": round(random.uniform(-180, 180), 1),
             }
             await websocket.send_json({"type": "telemetry:update", "payload": telemetry_payload})
 

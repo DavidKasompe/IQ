@@ -26,6 +26,7 @@ LAP_COLUMN_ALIASES = [
 ]
 
 LAP_TIME_COLUMN_ALIASES = [
+    "lap_time",  # Created by load_csv from timestamp diffs
     "timestamp",  # Will parse this from your CSV
     "LapTimeSeconds",
     "LapTime",
@@ -54,12 +55,16 @@ DRIVER_COLUMN_ALIASES = [
     "Competitor",
 ]
 
-SPEED_COLUMNS = ["Speed", "SpeedKPH", "Speed (kph)", "Velocity", "KMH"]
-THROTTLE_COLUMNS = ["Throttle", "Throttle %", "ThrottlePercent"]
-BRAKE_COLUMNS = ["Brake", "Brake %", "BrakePercent", "BRAKE"]
-RPM_COLUMNS = ["RPM", "EngineRPM"]
-GEAR_COLUMNS = ["Gear", "CurrentGear"]
+SPEED_COLUMNS = ["Speed", "SpeedKPH", "Speed (kph)", "Velocity", "KMH", "speed"]
+THROTTLE_COLUMNS = ["Throttle", "Throttle %", "ThrottlePercent", "aps"]
+BRAKE_COLUMNS = ["Brake", "Brake %", "BrakePercent", "BRAKE", "pbrake_f", "pbrake_r"]
+RPM_COLUMNS = ["RPM", "EngineRPM", "nmot"]
+GEAR_COLUMNS = ["Gear", "CurrentGear", "gear"]
 TIRE_WEAR_COLUMNS = ["TireWear", "TyreWear", "Tire Wear"]
+ACCELERATION_COLUMNS = ["AccX", "AccY", "accx_can", "accy_can"]
+STEERING_COLUMNS = ["Steering", "SteeringAngle", "Steering_Angle"]
+LAT_COLUMNS = ["Lat", "Latitude", "lat", "gps_lat"]
+LON_COLUMNS = ["Lon", "Longitude", "lon", "gps_long"]
 
 
 def load_csv(name: str) -> pd.DataFrame:
@@ -71,11 +76,35 @@ def load_csv(name: str) -> pd.DataFrame:
     
     # Read CSV with timestamp parsing
     df = pd.read_csv(file_path, parse_dates=['timestamp'])
+
+    # Handle long-format telemetry (e.g. Barber)
+    if 'telemetry_name' in df.columns and 'telemetry_value' in df.columns:
+        # Pivot to wide format
+        # We need to aggregate duplicates if any, but usually timestamp+vehicle_id+telemetry_name is unique
+        # Using pivot_table to handle potential duplicates by taking the first or mean
+        df = df.pivot_table(
+            index=['timestamp', 'vehicle_id', 'lap'], 
+            columns='telemetry_name', 
+            values='telemetry_value',
+            aggfunc='first'
+        ).reset_index()
+        
+        # Ensure column names are clean
+        df.columns.name = None
     
+    # Reconstruct GPS from VBOX minutes (Barber specific)
+    if 'VBOX_Lat_Min' in df.columns and 'VBOX_Long_Minutes' in df.columns:
+        # Barber is approx 33N, 86W.
+        # Lat = 33 + min/60
+        # Lon = -(86 + min/60)
+        df['lat'] = 33 + df['VBOX_Lat_Min'] / 60
+        df['lon'] = -(86 + df['VBOX_Long_Minutes'] / 60)
+
     # Calculate lap times from timestamps if needed
     if 'timestamp' in df.columns and 'lap' in df.columns:
         df = df.sort_values(['vehicle_id', 'lap', 'timestamp'])
-        df['lap_time'] = df.groupby(['vehicle_id', 'lap'])['timestamp'].diff().dt.total_seconds()
+        # Calculate lap time as difference from previous lap's timestamp
+        df['lap_time'] = df.groupby('vehicle_id')['timestamp'].diff().dt.total_seconds()
         
     return df
 
@@ -95,6 +124,9 @@ def _parse_time_to_seconds(value) -> Optional[float]:
     if value is None:
         return None
     if isinstance(value, (int, float)):
+        import math
+        if math.isnan(value):
+            return None
         return float(value)
     if isinstance(value, str):
         stripped = value.strip()
@@ -180,7 +212,10 @@ def derive_telemetry_snapshot(df: pd.DataFrame, fallback: Optional[dict] = None)
     brake_avg = _average_for_columns(df, BRAKE_COLUMNS)
     rpm_avg = _average_for_columns(df, RPM_COLUMNS)
     gear_avg = _average_for_columns(df, GEAR_COLUMNS)
+    gear_avg = _average_for_columns(df, GEAR_COLUMNS)
     tire_wear_avg = _average_for_columns(df, TIRE_WEAR_COLUMNS)
+    lat_avg = _average_for_columns(df, LAT_COLUMNS)
+    lon_avg = _average_for_columns(df, LON_COLUMNS)
 
     if speed_avg is not None:
         snapshot["speed"] = round(speed_avg, 1)
@@ -194,6 +229,10 @@ def derive_telemetry_snapshot(df: pd.DataFrame, fallback: Optional[dict] = None)
         snapshot["gear"] = round(gear_avg)
     if tire_wear_avg is not None:
         snapshot["tireWear"] = round(tire_wear_avg, 1)
+    if lat_avg is not None:
+        snapshot["lat"] = lat_avg
+    if lon_avg is not None:
+        snapshot["lon"] = lon_avg
 
     return snapshot
 
@@ -210,6 +249,11 @@ def summarize_driver_performance(df: pd.DataFrame, fallback: Optional[List[dict]
         return deepcopy(fallback) if fallback is not None else []
 
     speeds_col = _find_column(df, SPEED_COLUMNS)
+    throttle_col = _find_column(df, THROTTLE_COLUMNS)
+    brake_col = _find_column(df, BRAKE_COLUMNS)
+    rpm_col = _find_column(df, RPM_COLUMNS)
+    gear_col = _find_column(df, GEAR_COLUMNS)
+    steering_col = _find_column(df, STEERING_COLUMNS)
 
     driver_groups = {}
     for _, row in df.iterrows():
@@ -220,41 +264,80 @@ def summarize_driver_performance(df: pd.DataFrame, fallback: Optional[List[dict]
         time_seconds = _parse_time_to_seconds(row[time_col])
         if time_seconds is None:
             continue
+            
+        # Filter out invalid/unreasonably short laps (e.g. glitches or out-laps)
+        if time_seconds < 30:
+            continue
 
-        speed_value = None
-        if speeds_col is not None:
-            speed_value = row[speeds_col]
-            try:
-                speed_value = float(speed_value)
-            except (TypeError, ValueError):
-                speed_value = None
+        def _get_val(col):
+            if col is not None:
+                try:
+                    return float(row[col])
+                except (TypeError, ValueError):
+                    return None
+            return None
+
+        speed_val = _get_val(speeds_col)
+        throttle_val = _get_val(throttle_col)
+        brake_val = _get_val(brake_col)
+        rpm_val = _get_val(rpm_col)
+        gear_val = _get_val(gear_col)
+        steering_val = _get_val(steering_col)
 
         stats = driver_groups.setdefault(
             driver_name,
             {
                 "bestLap": None,
                 "speeds": [],
+                "throttles": [],
+                "brakes": [],
+                "rpms": [],
+                "gears": [],
+                "steerings": [],
             },
         )
 
         if stats["bestLap"] is None or time_seconds < stats["bestLap"]:
             stats["bestLap"] = time_seconds
 
-        if speed_value is not None:
-            stats["speeds"].append(speed_value)
+        if speed_val is not None: stats["speeds"].append(speed_val)
+        if throttle_val is not None: stats["throttles"].append(throttle_val)
+        if brake_val is not None: stats["brakes"].append(brake_val)
+        if rpm_val is not None: stats["rpms"].append(rpm_val)
+        if gear_val is not None: stats["gears"].append(gear_val)
+        if steering_val is not None: stats["steerings"].append(steering_val)
 
+    import math
     summary = []
     for name, stats in driver_groups.items():
         best_lap = stats["bestLap"]
-        if best_lap is None:
+        if best_lap is None or (isinstance(best_lap, float) and math.isnan(best_lap)):
             continue
-        avg_speed = mean(stats["speeds"]) if stats["speeds"] else None
+        
+        def _safe_mean(lst):
+            if not lst: return None
+            val = mean(lst)
+            if isinstance(val, float) and math.isnan(val): return None
+            return val
+
+        avg_speed = _safe_mean(stats["speeds"])
+        avg_throttle = _safe_mean(stats["throttles"])
+        avg_brake = _safe_mean(stats["brakes"])
+        avg_rpm = _safe_mean(stats["rpms"])
+        avg_gear = _safe_mean(stats["gears"])
+        avg_steering = _safe_mean(stats["steerings"])
+            
         summary.append(
             {
                 "name": name,
                 "role": "Driver",
                 "bestLap": round(best_lap, 3),
                 "avgSpeed": round(avg_speed, 1) if avg_speed is not None else None,
+                "avgThrottle": round(avg_throttle, 1) if avg_throttle is not None else None,
+                "avgBrake": round(avg_brake, 1) if avg_brake is not None else None,
+                "avgRPM": round(avg_rpm) if avg_rpm is not None else None,
+                "avgGear": round(avg_gear, 1) if avg_gear is not None else None,
+                "avgSteering": round(avg_steering, 1) if avg_steering is not None else None,
             }
         )
 
